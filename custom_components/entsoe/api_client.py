@@ -156,7 +156,7 @@ class EntsoeClient:
 
                 # Parse the resolution, we only support the 'PTxM' format
                 interval = get_interval_minutes(resolution)
-                data = self.process_points(period, start_time, interval)
+                data = self.process_points(period, start_time, interval, end_time)
                 if resolution != self.configuration_period:
                     _LOGGER.debug(
                         f"Got {interval} minutes interval prices, but period is configured on {self.configuration_period} minutes. Averaging data into intervals of {self.configuration_period} minutes."
@@ -172,7 +172,11 @@ class EntsoeClient:
 
     # processing hourly prices info -> thats easy
     def process_points(
-            self, period: ET.Element, start_time: datetime, interval: int
+            self,
+            period: ET.Element,
+            start_time: datetime,
+            interval: int,
+            end_time: datetime | None = None,
     ) -> dict:
         _LOGGER.debug(f"Processing prices based on interval {interval} minutes")
         # Extract (position, price) pairs
@@ -183,9 +187,18 @@ class EntsoeClient:
         if not points:
             return {}
 
+        # A repeated price is left out of the document (A03 curve), also at
+        # the end of the period, so carry the last price up to the period's
+        # declared end, not just to the last point received (upstream #319).
+        last_position = points[-1][0]
+        if end_time is not None:
+            last_position = max(
+                last_position, (end_time - start_time) // timedelta(minutes=interval)
+            )
+
         data = {}
         last_price = None
-        for pos in range(points[0][0], points[-1][0] + 1):
+        for pos in range(points[0][0], last_position + 1):
             if points and pos == points[0][0]:
                 last_price = points.pop(0)[1]
             data[start_time + timedelta(minutes=(pos - 1) * interval)] = last_price
