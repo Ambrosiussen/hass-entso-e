@@ -4,13 +4,13 @@ import enum
 import logging
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Union
 
 import asyncio
+import re
 
 import aiohttp
-import pytz
 from aiohttp import ClientError
 
 from custom_components.entsoe.const import DEFAULT_PERIOD
@@ -21,8 +21,41 @@ _LOGGER = logging.getLogger(__name__)
 API_URLS = ["https://web-api.tp.entsoe.eu/api", "https://external-api.tp.entsoe.eu/api"]
 DATETIMEFORMAT = "%Y%m%d%H00"
 
+# A healthy ENTSO-e answer can take 20-40 s, so the old 10 s limit turned a
+# slow API into an outage (upstream #325, #340).
+API_TIMEOUT_TOTAL = 60  # seconds for one request
+API_TIMEOUT_CONNECT = 10  # seconds to open the connection
+API_RETRIES = 2  # attempts per host after a quick failure (HTTP 5xx, reset)
+API_RETRY_BACKOFF = 2  # seconds between those attempts
+# Upper bound for one query over every host; the coordinator's own timeout.
+API_TOTAL_BUDGET = API_TIMEOUT_TOTAL * len(API_URLS) + 30
+
+_TOKEN_IN_URL = re.compile(r"securityToken=[^&'\"\s]*")
+
+
+def describe_error(exc: BaseException | None, api_key: str | None = None) -> str:
+    """Describe an exception in a form that is safe to log.
+
+    aiohttp puts the full request URL, security token included, in its
+    errors, so the token is masked. str() of a timeout is empty, so the
+    exception type is always named.
+    """
+    if exc is None:
+        return "no request was made"
+    text = _TOKEN_IN_URL.sub("securityToken=***", str(exc))
+    if api_key:
+        text = text.replace(api_key, "***")
+    name = type(exc).__name__
+    return f"{name}: {text}" if text else name
+
+
 class EntsoeException(Exception):
     pass
+
+
+class EntsoeAuthError(EntsoeException):
+    """ENTSO-e refused the security token (HTTP 401)."""
+
 
 class EntsoeClient:
 
@@ -42,26 +75,56 @@ class EntsoeClient:
             "periodEnd": end.strftime(DATETIMEFORMAT),
         }
         params.update(base_params)
+        _LOGGER.debug(
+            "Requesting prices with params %s", {**params, "securityToken": "***"}
+        )
 
-        timeout = aiohttp.ClientTimeout(total=10, connect=5)
-        last_error = None
-        for url in API_URLS:
-            _LOGGER.debug(f"Performing request to {url} with params {params}")
-            async with aiohttp.ClientSession() as session:
-                try:
-                    async with aiohttp.ClientSession(timeout=timeout) as session:
-                      response = await session.get(url=url, params=params, raise_for_status=True)
-                      return await response.text()
-                except aiohttp.ClientResponseError as e:
-                    if e.status == 401:
-                        raise  # Don't retry on auth failures
-                    _LOGGER.info(e)
-                    continue
-                except ClientError as e:
-                    _LOGGER.info(e)
-                    continue
+        timeout = aiohttp.ClientTimeout(
+            total=API_TIMEOUT_TOTAL, connect=API_TIMEOUT_CONNECT
+        )
+        last_error: BaseException | None = None
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for url in API_URLS:
+                for attempt in range(1, API_RETRIES + 1):
+                    try:
+                        async with session.get(
+                            url=url, params=params, raise_for_status=True
+                        ) as response:
+                            return await response.text()
+                    except aiohttp.ClientResponseError as exc:
+                        if exc.status == 401:
+                            # Don't retry, and don't chain: exc holds the URL.
+                            raise EntsoeAuthError(
+                                "ENTSO-e refused the API key (HTTP 401)"
+                            ) from None
+                        last_error = exc
+                    except TimeoutError as exc:
+                        # Above ClientError: aiohttp's ServerTimeoutError is
+                        # both. A host that hung for the whole timeout will
+                        # hang again, so go straight to the next one.
+                        last_error = exc
+                        _LOGGER.info(
+                            "Request to %s timed out after %s s, trying the next host",
+                            url,
+                            API_TIMEOUT_TOTAL,
+                        )
+                        break
+                    except ClientError as exc:
+                        last_error = exc
+                    _LOGGER.info(
+                        "Request to %s failed (attempt %s/%s): %s",
+                        url,
+                        attempt,
+                        API_RETRIES,
+                        describe_error(last_error, self.api_key),
+                    )
+                    if attempt < API_RETRIES:
+                        await asyncio.sleep(API_RETRY_BACKOFF)
 
-        raise EntsoeException(f"All ENTSO-e API endpoints failed: {last_error}")
+        raise EntsoeException(
+            "All ENTSO-e API endpoints failed: "
+            + describe_error(last_error, self.api_key)
+        )
 
     def _remove_namespace(self, tree):
         """Remove namespaces in the passed XML tree for easier tag searching."""
@@ -134,7 +197,7 @@ class EntsoeClient:
                 response_start = period.find(".//timeInterval/start").text
                 start_time = (
                     datetime.strptime(response_start, "%Y-%m-%dT%H:%MZ")
-                    .replace(tzinfo=pytz.UTC)
+                    .replace(tzinfo=timezone.utc)
                     .astimezone()
                 )
                 start_time = start_time.replace(minute=0)  # ensure we start from the whole hour
@@ -142,7 +205,7 @@ class EntsoeClient:
                 response_end = period.find(".//timeInterval/end").text
                 end_time = (
                     datetime.strptime(response_end, "%Y-%m-%dT%H:%MZ")
-                    .replace(tzinfo=pytz.UTC)
+                    .replace(tzinfo=timezone.utc)
                     .astimezone()
                 )
                 _LOGGER.debug(

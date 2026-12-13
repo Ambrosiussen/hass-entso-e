@@ -7,6 +7,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -22,7 +23,7 @@ from .const import (
     DOMAIN,
     CONF_PERIOD,
 )
-from .coordinator import EntsoeCoordinator
+from .coordinator import STORAGE_VERSION, EntsoeCoordinator, storage_key
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     entsoe_coordinator = EntsoeCoordinator(
         hass,
+        entry,
         api_key=api_key,
         area=area,
         period=period,
@@ -63,8 +65,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = entsoe_coordinator
 
-    # Fetch initial data, so we have data when entities subscribe and set up the platform
-    await entsoe_coordinator.async_config_entry_first_refresh()
+    await entsoe_coordinator.async_load_stored_prices()
+    if entsoe_coordinator.data and entsoe_coordinator.today_data_available():
+        # Prices saved before the restart still cover today: start with them
+        # and fetch in the background, so a slow or failing API neither holds
+        # up start-up nor leaves the sensors unavailable.
+        entry.async_create_background_task(
+            hass, entsoe_coordinator.async_refresh(), f"{DOMAIN} first refresh"
+        )
+    else:
+        # Fetch initial data, so we have data when entities subscribe and set up the platform
+        await entsoe_coordinator.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
 
@@ -76,6 +87,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         hass.data[DOMAIN].pop(entry.entry_id)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the stored prices with the entry."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()
 
 
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:

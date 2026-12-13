@@ -2,24 +2,34 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-import aiohttp
-import async_timeout
 import homeassistant.helpers.config_validation as cv
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.template import Template
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt
 from jinja2 import pass_context
 
-from .api_client import EntsoeClient
-from .const import AREA_INFO, CALCULATION_MODE, DEFAULT_MODIFYER, ENERGY_SCALES
+from .api_client import API_TOTAL_BUDGET, EntsoeAuthError, EntsoeClient, describe_error
+from .const import AREA_INFO, CALCULATION_MODE, DEFAULT_MODIFYER, DOMAIN, ENERGY_SCALES
 from .utils import get_interval_minutes, bucket_time
 
 # depending on timezone les than 24 hours could be returned.
 MIN_HOURS = 20
+
+# While prices we need are missing, poll this often instead of once a period.
+RETRY_INTERVAL = timedelta(minutes=10)
+
+# The last raw prices are kept across restarts, one file per config entry.
+STORAGE_VERSION = 1
+
+
+def storage_key(entry_id: str) -> str:
+    return f"{DOMAIN}.{entry_id}"
 
 
 # This class contains actually two main tasks
@@ -31,6 +41,7 @@ class EntsoeCoordinator(DataUpdateCoordinator):
     def __init__(
             self,
             hass: HomeAssistant,
+            config_entry: ConfigEntry | None,
             api_key,
             area,
             period,
@@ -53,6 +64,14 @@ class EntsoeCoordinator(DataUpdateCoordinator):
         self.filtered_hourprices = []
         self.lock = asyncio.Lock()
         self._last_cleanup_date = None
+        # Prices as ENTSO-e sent them, before the modifier template; saved so
+        # a restart during an API outage still has today's prices.
+        self._raw_prices: dict = {}
+        self._store = (
+            Store(hass, STORAGE_VERSION, storage_key(config_entry.entry_id))
+            if config_entry is not None
+            else None
+        )
 
         # Check incase the sensor was setup using config flow.
         # This blow up if the template isnt valid.
@@ -66,11 +85,14 @@ class EntsoeCoordinator(DataUpdateCoordinator):
                 self.modifyer = cv.template(DEFAULT_MODIFYER)
 
         logger = logging.getLogger(__name__)
+        self._normal_interval = timedelta(minutes=self.period_minutes)
+        self._retry_interval = min(RETRY_INTERVAL, self._normal_interval)
         super().__init__(
             hass,
             logger,
+            config_entry=config_entry,
             name="ENTSO-e coordinator",
-            update_interval=timedelta(minutes=self.period_minutes),
+            update_interval=self._normal_interval,
         )
 
     # ENTSO: recalculate the price using the given template
@@ -122,30 +144,95 @@ class EntsoeCoordinator(DataUpdateCoordinator):
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         if self.check_update_needed(now) is False:
             self.logger.debug("Skipping api fetch. All data is already available")
+            self._set_retry_interval(False)
             return self.data
 
         yesterday = today - timedelta(days=1)
         tomorrow_evening = yesterday + timedelta(hours=71)
 
         self.logger.debug(f"fetching prices for start date: {yesterday} to end date: {tomorrow_evening}")
-        data = await self.fetch_prices(yesterday, tomorrow_evening)
+        try:
+            data = await self.fetch_prices(yesterday, tomorrow_evening)
+        except UpdateFailed:
+            self._set_retry_interval(True)
+            raise
         self.logger.debug(f"received data = {data}")
-
 
         if data is not None:
             if data is self.data:
                 # Degraded mode returned cached data; don't re-parse already-processed prices
                 self.logger.debug("Using cached data from degraded mode")
+                self._set_retry_interval(True)
                 return data
             parsed_data = self.parse_hourprices(data)
             self.logger.debug(
                 f"received pricing data from entso-e for {len(data)} hours"
             )
             self.data = parsed_data
+            self._raw_prices = data
+            await self._async_save_prices()
+            # Still incomplete (tomorrow not published yet): look again soon.
+            self._set_retry_interval(self.check_update_needed(now))
             return parsed_data
-        
+
         # Return existing data if available, otherwise empty dict
+        self._set_retry_interval(True)
         return self.data if self.data is not None else {}
+
+    def _set_retry_interval(self, retry: bool) -> None:
+        interval = self._retry_interval if retry else self._normal_interval
+        if self.update_interval != interval:
+            self.logger.debug("Next ENTSO-e fetch in %s", interval)
+            self.update_interval = interval
+
+    # STORAGE: keep the raw prices across restarts
+    async def _async_save_prices(self) -> None:
+        if self._store is None:
+            return
+        keep_from = self.today - timedelta(days=1)
+        await self._store.async_save(
+            {
+                "area": self.area,
+                "period": self.period,
+                "prices": {
+                    ts.isoformat(): price
+                    for ts, price in self._raw_prices.items()
+                    if ts >= keep_from
+                },
+            }
+        )
+
+    async def async_load_stored_prices(self) -> None:
+        """Start from the prices saved before the last restart, if still current."""
+        if self._store is None:
+            return
+        stored = await self._store.async_load()
+        if not stored:
+            return
+        if stored.get("area") != self.area or stored.get("period") != self.period:
+            self.logger.debug("Stored prices are for another area or period, ignored")
+            return
+        keep_from = self.today - timedelta(days=1)
+        try:
+            raw = {
+                ts: float(price)
+                for ts, price in (
+                    (datetime.fromisoformat(key).astimezone(), value)
+                    for key, value in stored["prices"].items()
+                )
+                if ts >= keep_from
+            }
+            parsed = self.parse_hourprices(raw)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            self.logger.warning("Ignoring the stored ENTSO-e prices: %s", exc)
+            return
+        if not raw:
+            return
+        self._raw_prices = raw
+        self.data = parsed
+        self.logger.debug(
+            "Loaded %s stored prices, up to %s", len(raw), max(raw)
+        )
 
     # ENTSO: check if we need to refresh the data. If we have None, or less than 20hrs left for today, or less than 20hrs tomorrow and its after 11
     def check_update_needed(self, now):
@@ -160,32 +247,38 @@ class EntsoeCoordinator(DataUpdateCoordinator):
     # ENTSO: new prices using an async job
     async def fetch_prices(self, start_date, end_date):
         try:
-            async with async_timeout.timeout(10):
+            async with asyncio.timeout(API_TOTAL_BUDGET):
                 client = EntsoeClient(api_key=self.api_key, period=self.period)
                 return await client.query_day_ahead_prices(
                     country_code=self.area, start=start_date, end=end_date
                 )
 
+        except EntsoeAuthError as exc:
+            raise UpdateFailed("Unauthorized: Please check your API-key.") from exc
         except Exception as exc:
-            if isinstance(exc, aiohttp.ClientResponseError) and exc.status == 401:
-                raise UpdateFailed("Unauthorized: Please check your API-key.") from exc
+            reason = describe_error(exc, self.api_key)
             if self.data is not None and len(self.data) > 0:
-                newest_timestamp = max(self.data.keys())
-                if newest_timestamp > dt.now():
+                # The newest price holds until the end of its period.
+                valid_until = max(self.data.keys()) + timedelta(
+                    minutes=self.period_minutes
+                )
+                if valid_until > dt.now():
                     self.logger.warning(
-                        f"Warning the integration is running in degraded mode (falling back on stored data) since fetching the latest ENTSOE-e prices failed with exception: {exc}."
+                        "Warning the integration is running in degraded mode "
+                        "(falling back on stored data up to %s) since fetching "
+                        "the latest ENTSO-e prices failed: %s",
+                        valid_until,
+                        reason,
                     )
                     return self.data
                 else:
                     raise UpdateFailed(
-                        f"The latest available data is older than the current time. Therefore entities will no longer update. Error: {exc}"
+                        f"The latest available data is older than the current time. Therefore entities will no longer update. Error: {reason}"
                     ) from exc
             else:
-                self.logger.error("Failed fetching data from Entso-e")
-                raise UpdateFailed("Fetching data from Entso-e failed.") from exc
-                # self.logger.warning(
-                #     f"Warning the integration doesn't have any up to date local data this means that entities won't get updated but access remains to restorable entities: {exc}."
-                # )
+                raise UpdateFailed(
+                    f"Fetching data from Entso-e failed: {reason}"
+                ) from exc
 
     @property
     def today(self):
