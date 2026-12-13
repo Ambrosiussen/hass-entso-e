@@ -214,8 +214,14 @@ class EntsoeSensor(CoordinatorEntity, RestoreSensor):
         super().__init__(coordinator)
 
     async def async_added_to_hass(self) -> None:
-        """Restore last known state on startup."""
+        """Restore the last known state if there is no fresh value yet."""
         await super().async_added_to_hass()
+        # async_update has already run (update_before_add), so a value here is
+        # current. Restoring over it would show the value from before the
+        # restart or reload, e.g. one priced with an old modifier, until the
+        # next scheduled update.
+        if self._attr_native_value is not None:
+            return
         if (last_sensor_data := await self.async_get_last_sensor_data()) is not None:
             self._attr_native_value = last_sensor_data.native_value
 
