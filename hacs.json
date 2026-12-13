@@ -1,7 +1,5 @@
 {
   "name": "ENTSO-e Transparency Platform",
-  "homeassistant": "2024.1.0",
-  "render_readme": true,
-  "zip_release": true,
-  "filename": "entsoe.zip"
+  "homeassistant": "2025.1.0",
+  "render_readme": true
 }

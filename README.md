@@ -1,4 +1,14 @@
 # Home Assistant ENTSO-e Transparency Platform Energy Prices [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/donate/?hosted_button_id=J6LK5FLATEUNC)
+
+> **About this fork.** Upstream [JaccoR/hass-entso-e](https://github.com/JaccoR/hass-entso-e) v0.7.5 plus fixes that are still open there:
+> - a slow ENTSO-e answer (20-40 s is normal) no longer counts as an outage, and a host that times out falls through to the second one (upstream #325, #340);
+> - the API token is masked in log lines and error texts;
+> - the last prices are kept across restarts, so a restart during an outage no longer leaves every price sensor unavailable;
+> - while prices are missing (an outage, or tomorrow not yet published) it looks again every 10 minutes instead of every hour;
+> - price points that ENTSO-e leaves out at the end of a period are kept (upstream #319);
+> - the sensors are created in the `sensor` domain; `entsoe.*` stops working in Home Assistant 2027.5 (upstream #312). Existing entity ids don't change.
+>
+> Install it as a custom repository; releases are not published, the Marketplace follows the `main` branch.
 Custom component for Home Assistant to fetch energy prices of all European countries from the ENTSO-e Transparency Platform (https://transparency.entsoe.eu/).
 Day ahead energy prices are added as a sensor and can be used in automations to switch equipment. A 24 Hour forecast of the energy prices is in the sensors attributes and can be shown in a graph:
 
