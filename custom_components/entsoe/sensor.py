@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.sensor import (
+    ENTITY_ID_FORMAT,
     RestoreSensor,
     SensorDeviceClass,
     SensorEntityDescription,
@@ -173,12 +174,16 @@ class EntsoeSensor(CoordinatorEntity, RestoreSensor):
 
         if name not in (None, ""):
             # The Id used for addressing the entity in the ui, recorder history etc.
-            self.entity_id = f"{DOMAIN}.{slugify(name)}_{slugify(description.name)}"
+            # It must be in the sensor domain: entsoe.* is deprecated and
+            # stops working in Home Assistant 2027.5 (upstream #312, #318).
+            self.entity_id = ENTITY_ID_FORMAT.format(
+                f"{slugify(name)}_{slugify(description.name)}"
+            )
             # unique id in .storage file for ui configuration.
             self._attr_unique_id = f"entsoe.{name}_{description.key}"
             self._attr_name = f"{description.name} ({name})"
         else:
-            self.entity_id = f"{DOMAIN}.{slugify(description.name)}"
+            self.entity_id = ENTITY_ID_FORMAT.format(slugify(description.name))
             self._attr_unique_id = f"entsoe.{description.key}"
             self._attr_name = f"{description.name}"
 
