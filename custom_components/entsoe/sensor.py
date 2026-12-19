@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -16,7 +17,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
-from homeassistant.core import HassJob, HomeAssistant
+from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.helpers import event
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -232,6 +233,11 @@ class EntsoeSensor(CoordinatorEntity, RestoreSensor):
             self._unsub_update = None
         await super().async_will_remove_from_hass()
 
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Recalculate when the coordinator has fetched, not only next period."""
+        self.async_schedule_update_ha_state(True)
+
     async def async_update(self) -> None:
         """Get the latest data and updates the states."""
         # _LOGGER.debug(f"update function for '{self.entity_id} called.'")
@@ -241,12 +247,14 @@ class EntsoeSensor(CoordinatorEntity, RestoreSensor):
             self._unsub_update()
             self._unsub_update = None
 
-        # Schedule the next update after the interval
+        # Schedule the next update at the start of the next period. Not at the
+        # coordinator's update_interval: that is shorter while prices are
+        # missing, which puts this moment in the past and fires it again at once.
         self._unsub_update = event.async_track_point_in_utc_time(
             self.hass,
             self._update_job,
             bucket_time(utcnow(), self.coordinator.period_minutes)
-            + self.coordinator.update_interval,
+            + timedelta(minutes=self.coordinator.period_minutes),
         )
 
         # ensure the calculated data is refreshed
